@@ -693,6 +693,16 @@
   </div>
 
   <div class="field" data-pane="conn">
+    <label for="thinkSel">🧠 考える深さ（Gemini 3・4系）</label>
+    <select id="thinkSel">
+      <option value="">おまかせ（モデルの標準）</option>
+      <option value="medium">ふつう（medium）</option>
+      <option value="low">少なめ（low・節約）</option>
+    </select>
+    <div class="hint">返事の前に裏で「考える」量だよ。考えたぶんも出力として課金されるから、少なめにするとAPI代が下がりやすい（そのかわり深い読み取りは少し浅くなるかも）。標準はモデルごとに違って、Hydrogenは高め、Carbon・Argonは中くらい。対応していないモデルは自動でおまかせに戻して送るよ。この設定はこのアプリ（キャラ）だけに効くよ。</div>
+  </div>
+
+  <div class="field" data-pane="conn">
     <label for="imgModel">画像モデル名</label>
     <input type="text" id="imgModel" placeholder="gemini-2.5-flash-image">
     <button type="button" class="btn line" id="findImgBtn" style="margin-top:8px;padding:9px;font-size:13px">🔍 使える画像モデルを探す</button>
@@ -947,6 +957,7 @@
     model: KP + 'model',
     modelList: KP + 'modellist',
     safety: KP + 'safety',
+    thinkLv: KP + 'thinklv',
     world: KP + 'world',
     imgModel: KP + 'imgmodel',
     name:  KP + 'charname',
@@ -1768,6 +1779,7 @@
   const JPY_RATE = 150; // 1ドル＝何円で換算するか（ここを書き換えれば調整できるよ）
   // 期間限定セールの終了日時（この時刻より前はセール価格で計算）
   const PROMO_UNTIL_2026 = new Date(2027, 0, 1).getTime();   // 2026/12/31まで半額 → 2027/1/1から正規料金
+  const GEMINI4_INTRO_UNTIL = new Date(2026, 11, 1).getTime();  // Carbon・Argonの導入価格は2026/11/30まで → 12/1から正規料金
 
   // [モデル名の判定, 入力単価, 出力単価, (任意)セール情報]  ※100万トークンあたりUSD
   const MODEL_PRICES = [
@@ -1778,7 +1790,10 @@
     [/gemini-3\.5-flash/i,       1.50, 9.00],
     [/gemini-3\.[678]-flash(?!-lite)/i, 1.50, 7.50, { until: PROMO_UNTIL_2026, in: 0.75, out: 3.75 }],  // 3.6/3.7/3.8は同料金・年内は半額
     [/gemini-2\.5-pro/i,         1.25, 10.0],
-    [/argon/i,                   4.00, 20.0, { until: PROMO_UNTIL_2026, in: 2.00, out: 10.0 }],  // Gemini 4 Argon・年内はプロモ半額
+    [/argon/i,                   4.00, 20.0, { until: GEMINI4_INTRO_UNTIL, in: 2.00, out: 10.0 }],  // Gemini 4 Argon・11/30まで導入価格、12/1から倍
+    [/carbon/i,                  4.00, 20.0, { until: GEMINI4_INTRO_UNTIL, in: 2.00, out: 10.0 }],  // Gemini 4 Carbon・Argonと同じ
+    [/hydrogen/i,                1.50, 7.50],   // Gemini 4 Hydrogen
+    [/neon/i,                    3.00, 15.0],   // Gemini 4 Neon（11/18登場。単価は二次情報なので公式ページで要再確認）
     [/haiku/i,                   1.00, 5.00],
     [/sonnet-5/i,                2.00, 10.0],
     [/sonnet/i,                  3.00, 15.0],
@@ -1797,7 +1812,8 @@
         let pin = e[1], pout = e[2];
         if (e[3] && Date.now() < e[3].until){ pin = e[3].in; pout = e[3].out; }  // セール期間中は自動でセール価格
         const cached = Math.min(cachedTok || 0, inTok);
-        return ((inTok - cached) * pin + cached * pin * 0.1 + outTok * pout) / 1000000;
+        const cf = /hydrogen|neon/i.test(model) ? 0.05 : 0.1;   // Hydrogen・Neonはキャッシュ分が95%引き
+        return ((inTok - cached) * pin + cached * pin * cf + outTok * pout) / 1000000;
       }
     }
     return null; // 単価表にないモデルは料金不明（トークン数だけ数える）
@@ -1953,6 +1969,13 @@
       if (flag0(LS.search) && /gemini/i.test(model)){
         body.tools = [{ google_search: {} }];
       }
+      // 🧠 考える深さ（Gemini 3・4系だけ。2.5系やGemmaは別の仕組みなので触らない）
+      {
+        const lv = get(LS.thinkLv,'');
+        if ((lv === 'low' || lv === 'medium') && /gemini-[3-9]/i.test(model)){
+          body.generationConfig = { thinkingConfig: { thinkingLevel: lv } };
+        }
+      }
       if (/gemma/i.test(model) && !(curThread() && curThread().rp)){
         for (let i = msgs.length - 1; i >= 0; i--){
           if (msgs[i].role === 'user'){
@@ -1991,7 +2014,21 @@
 
     let data, reply;
     try {
-      const r1 = await runOnce(url, headers, body, extract);
+      let r1;
+      try {
+        r1 = await runOnce(url, headers, body, extract);
+      } catch(e0){
+        // 「考える深さ」を受け付けないモデルだった時は、設定なし（おまかせ）でもう一度
+        if (provider === 'gemini' && body.generationConfig && body.generationConfig.thinkingConfig &&
+            /thinking|level|generation_?config/i.test(e0.message)){
+          delete body.generationConfig;
+          r1 = await runOnce(url, headers, body, extract);
+          if (!window.__thinkWarned){
+            window.__thinkWarned = true;
+            addBubble('error','🧠 このモデルは「考える深さ」の指定を受け付けなかったので、おまかせで送ったよ（このお知らせは1回だけ）');
+          }
+        } else throw e0;
+      }
       data = r1.data; reply = r1.reply;
       // 使用トークンを記録（各社の返事に正確な数が入っている）
       try {
@@ -3515,6 +3552,7 @@
     document.getElementById('imgModel').value = get(LS.imgModel,'gemini-2.5-flash-image');
     document.getElementById('imgLook').value = get(LS.imgLook,'');
     document.getElementById('safetySel').value = get(LS.safety,'default');
+    document.getElementById('thinkSel').value = get(LS.thinkLv,'');
     document.getElementById('worldSel').value = get(LS.world,'app');
     const dt = curThread();
     document.getElementById('depthSel').value = String((dt && dt.depth) || 40);
@@ -3621,6 +3659,7 @@
     localStorage.setItem(LS.imgModel, document.getElementById('imgModel').value.trim() || 'gemini-2.5-flash-image');
     localStorage.setItem(LS.imgLook, document.getElementById('imgLook').value.trim());
     localStorage.setItem(LS.safety, document.getElementById('safetySel').value);
+    localStorage.setItem(LS.thinkLv, document.getElementById('thinkSel').value);
     localStorage.setItem(LS.world, document.getElementById('worldSel').value);
     const dts = curThread();
     if (dts){ dts.depth = parseInt(document.getElementById('depthSel').value, 10); saveThreads(); }
@@ -4624,8 +4663,8 @@
       body = { system_instruction: { parts: [{ text: sys }] }, contents: [{ role:'user', parts: parts }] };
       const ss = safetySettings();
       if (ss && !/gemma/i.test(model)) body.safetySettings = ss;
-      // 短いつぶやきは深く考えなくていいので「low」に（Gemini 3系のみ。初期設定はmedium）
-      if (thinkLow && /gemini-3/i.test(model)) body.generationConfig = { thinkingConfig: { thinkingLevel: 'low' } };
+      // 短いつぶやきは深く考えなくていいので「low」に（Gemini 3・4系。初期設定はモデルごとに違う）
+      if (thinkLow && /gemini-[3-9]/i.test(model)) body.generationConfig = { thinkingConfig: { thinkingLevel: 'low' } };
       url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(key);
       headers = { 'Content-Type':'application/json' };
       extract = d => { try { return d.candidates[0].content.parts.filter(pp => !pp.thought).map(pp => pp.text || '').join(''); } catch(e){ return ''; } };
